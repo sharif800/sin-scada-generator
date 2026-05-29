@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SIN SCADA Lab — Researcher Dashboard</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+  <script src="https://cdn.jsdelivr.net/npm/js-yaml@4/dist/js-yaml.min.js"></script>
+</head>
+<body>
+  <div id="toast-container" class="toast-container"></div>
+
+  <div class="app-shell">
+    <!-- ============ Sidebar ============ -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <h2>⚡ SIN SCADA Lab</h2>
+        <small>Synthetic Data Research Environment</small>
+      </div>
+
+      <div class="nav-section">Workflow</div>
+      <a class="nav-item active" onclick="switchTab('overview')" data-tab="overview">
+        <span class="icon">📊</span> Overview
+      </a>
+      <a class="nav-item" onclick="switchTab('generate')" data-tab="generate">
+        <span class="icon">🔬</span> Generate Baseline
+      </a>
+      <a class="nav-item" onclick="switchTab('train')" data-tab="train">
+        <span class="icon">🧠</span> Train CNN-LSTM
+      </a>
+      <a class="nav-item" onclick="switchTab('results')" data-tab="results">
+        <span class="icon">📈</span> Results & Metrics
+      </a>
+      <a class="nav-item" onclick="switchTab('iterate')" data-tab="iterate">
+        <span class="icon">🔄</span> Iterate & Re-test
+      </a>
+      <a class="nav-item" onclick="switchTab('compare')" data-tab="compare">
+        <span class="icon">⚖️</span> Compare Runs
+      </a>
+
+      <div class="nav-section">Configuration</div>
+      <a class="nav-item" onclick="switchTab('scenarios')" data-tab="scenarios">
+        <span class="icon">📝</span> Scenario Editor
+      </a>
+
+      <div class="sidebar-footer">
+        <div>Signed in as <strong>{{ user }}</strong></div>
+        <div style="margin-top:0.3rem"><a href="{{ url_for('logout') }}">Sign out</a></div>
+        <div style="margin-top:0.6rem;font-size:0.7rem">SIMULATION_ONLY = {{ sim_flag }}</div>
+      </div>
+    </aside>
+
+    <!-- ============ Main Content ============ -->
+    <main class="main-content">
+
+      <!-- Tab bar (mobile-friendly) -->
+      <div class="tab-bar">
+        <button class="tab-btn active" data-tab="overview">Overview</button>
+        <button class="tab-btn" data-tab="generate">Generate</button>
+        <button class="tab-btn" data-tab="train">Train</button>
+        <button class="tab-btn" data-tab="results">Results</button>
+        <button class="tab-btn" data-tab="iterate">Iterate</button>
+        <button class="tab-btn" data-tab="compare">Compare</button>
+        <button class="tab-btn" data-tab="scenarios">Scenarios</button>
+      </div>
+
+      <!-- ==================== OVERVIEW ==================== -->
+      <div id="panel-overview" class="tab-panel active">
+        <h2 style="margin-bottom:1rem">Research Overview</h2>
+        <div class="grid-4" style="margin-bottom:1.5rem">
+          <div class="stat-card"><div class="stat-label">Total Experiments</div><div class="stat-value accent" id="stat-total-exp">0</div></div>
+          <div class="stat-card"><div class="stat-label">Trained Models</div><div class="stat-value accent" id="stat-trained">0</div></div>
+          <div class="stat-card"><div class="stat-label">Best F1 Score</div><div class="stat-value accent" id="stat-best-f1">—</div></div>
+          <div class="stat-card"><div class="stat-label">Total Sim Steps</div><div class="stat-value accent" id="stat-total-steps">0</div></div>
+        </div>
+
+        <div class="card" style="margin-bottom:1rem">
+          <div class="card-header">
+            <h3>Researcher Workflow</h3>
+          </div>
+          <div class="alert alert-info">
+            <strong>Step 1:</strong> Generate baseline data from a scenario &rarr;
+            <strong>Step 2:</strong> Train CNN-LSTM IDS &rarr;
+            <strong>Step 3:</strong> Review metrics &rarr;
+            <strong>Step 4:</strong> Iterate (modify params, re-test) &rarr;
+            <strong>Step 5:</strong> Compare runs to find optimal configuration
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><h3>Experiment History</h3></div>
+          <div id="experiment-list"></div>
+        </div>
+      </div>
+
+      <!-- ==================== GENERATE ==================== -->
+      <div id="panel-generate" class="tab-panel">
+        <h2 style="margin-bottom:1rem">Generate Baseline Dataset</h2>
+        <div class="card" id="card-generate">
+          <div class="card-header"><h3>Simulation Configuration</h3></div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Experiment Name</label>
+              <input type="text" id="gen-name" placeholder="e.g. baseline_v1">
+            </div>
+            <div class="form-group">
+              <label>Scenario File</label>
+              <select id="gen-scenario">
+                {% for s in scenarios %}
+                <option value="{{ s.filename }}">{{ s.filename }} ({{ s.duration }} steps, {{ s.num_events }} events)</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Random Seed</label>
+              <input type="number" id="gen-seed" value="42">
+            </div>
+            <div class="form-group">
+              <label>Duration Override (steps)</label>
+              <input type="number" id="gen-duration" placeholder="Leave empty for scenario default">
+            </div>
+            <div class="form-group">
+              <label>Base Load Override (MW)</label>
+              <input type="number" id="gen-baseload" step="0.1" placeholder="Leave empty for default">
+            </div>
+          </div>
+          <button class="btn btn-primary" onclick="runBaseline()">⚡ Generate Baseline Data</button>
+        </div>
+      </div>
+
+      <!-- ==================== TRAIN ==================== -->
+      <div id="panel-train" class="tab-panel">
+        <h2 style="margin-bottom:1rem">Train CNN-LSTM IDS</h2>
+        <div class="card" id="card-train">
+          <div class="card-header">
+            <h3>Training Configuration</h3>
+            <span id="train-exp-name" class="badge badge-blue">Select an experiment first</span>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Window Size (time steps)</label>
+              <input type="number" id="train-window" value="50">
+            </div>
+            <div class="form-group">
+              <label>Epochs</label>
+              <input type="number" id="train-epochs" value="10">
+            </div>
+            <div class="form-group">
+              <label>Learning Rate</label>
+              <input type="number" id="train-lr" value="0.001" step="0.0001">
+            </div>
+            <div class="form-group">
+              <label>Train / Test Ratio</label>
+              <input type="number" id="train-ratio" value="0.7" step="0.05" min="0.1" max="0.95">
+            </div>
+          </div>
+          <button class="btn btn-primary" onclick="trainModel()">🧠 Train Model</button>
+          <span style="color:var(--text-dim);font-size:0.82rem;margin-left:1rem">Runs on the selected experiment's data</span>
+        </div>
+      </div>
+
+      <!-- ==================== RESULTS ==================== -->
+      <div id="panel-results" class="tab-panel">
+        <h2 style="margin-bottom:1rem">Results & Metrics</h2>
+
+        <div class="card" style="margin-bottom:1rem">
+          <div class="card-header"><h3>Data Summary</h3></div>
+          <div id="result-details">
+            <div class="alert alert-info">Select or generate an experiment to view results.</div>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-bottom:1rem">
+          <div class="card">
+            <div class="card-header"><h3>Event Timeline</h3></div>
+            <div id="result-timeline" style="max-height:250px;overflow-y:auto">
+              <p style="color:var(--text-dim);font-size:0.85rem">No events to display.</p>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header"><h3>Physical Measurements</h3></div>
+            <div class="chart-container"><canvas id="chart-physics"></canvas></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:1rem">
+          <div class="card-header"><h3>IDS Classification Metrics</h3></div>
+          <div id="result-metrics">
+            <div class="alert alert-info">No training results yet. Train the CNN-LSTM model first.</div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:1rem">
+          <div class="card-header"><h3>Training History</h3></div>
+          <div class="chart-container"><canvas id="chart-training"></canvas></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><h3>Iterations on This Experiment</h3></div>
+          <div id="iteration-list">
+            <p style="color:var(--text-dim);font-size:0.85rem">No iterations yet.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== ITERATE ==================== -->
+      <div id="panel-iterate" class="tab-panel">
+        <h2 style="margin-bottom:1rem">Iterate & Re-test</h2>
+        <div class="alert alert-info" style="margin-bottom:1rem">
+          Modify parameters from the selected baseline experiment, re-run the simulation, and auto-train to compare results.
+        </div>
+        <div class="card" id="card-iterate">
+          <div class="card-header"><h3>Iteration Parameters</h3></div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Iteration Name</label>
+              <input type="text" id="iter-name" placeholder="e.g. more_attacks_v2">
+            </div>
+            <div class="form-group">
+              <label>Seed</label>
+              <input type="number" id="iter-seed" value="42">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Duration Override</label>
+              <input type="number" id="iter-duration" placeholder="Same as parent">
+            </div>
+            <div class="form-group">
+              <label>Base Load Override (MW)</label>
+              <input type="number" id="iter-baseload" step="0.1" placeholder="Same as parent">
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Custom Events (JSON array, optional)</label>
+            <textarea id="iter-events" class="yaml-editor" placeholder='[{"time": 100, "action": "open_breaker", "source": "attacker", "target": "PLC1"}]'></textarea>
+          </div>
+          <div class="form-row" style="align-items:end">
+            <div class="form-group">
+              <label><input type="checkbox" id="iter-autotrain" checked style="width:auto;margin-right:0.4rem"> Auto-train CNN-LSTM after generation</label>
+            </div>
+            <div class="form-group">
+              <label>Window Size</label>
+              <input type="number" id="iter-window" value="50">
+            </div>
+            <div class="form-group">
+              <label>Epochs</label>
+              <input type="number" id="iter-epochs" value="10">
+            </div>
+          </div>
+          <button class="btn btn-primary" onclick="runIteration()">🔄 Run Iteration</button>
+        </div>
+      </div>
+
+      <!-- ==================== COMPARE ==================== -->
+      <div id="panel-compare" class="tab-panel">
+        <h2 style="margin-bottom:1rem">Compare Experiment Runs</h2>
+        <div class="card" style="margin-bottom:1rem">
+          <div class="card-header"><h3>Select Experiments to Compare</h3></div>
+          <div style="max-height:300px;overflow-y:auto">
+            {% for exp in experiments %}
+            <label style="display:flex;align-items:center;gap:0.6rem;padding:0.5rem 0;font-size:0.88rem;cursor:pointer">
+              <input type="checkbox" class="compare-check" value="{{ exp.id }}" style="width:auto">
+              <span><strong>{{ exp.name or exp.id }}</strong></span>
+              <span class="badge {{ 'badge-green' if exp.metrics else 'badge-red' }}">{{ 'F1: ' ~ exp.metrics.f1 if exp.metrics else 'untrained' }}</span>
+            </label>
+            {% endfor %}
+          </div>
+          <button class="btn btn-primary" onclick="compareSelected()" style="margin-top:1rem">⚖️ Compare Selected</button>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Comparison Results</h3></div>
+          <div id="compare-results">
+            <p style="color:var(--text-dim);font-size:0.85rem">Select experiments above and click Compare.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== SCENARIOS ==================== -->
+      <div id="panel-scenarios" class="tab-panel">
+        <h2 style="margin-bottom:1rem">Scenario Editor</h2>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header"><h3>Available Scenarios</h3></div>
+            {% for s in scenarios %}
+            <div class="exp-item" onclick="loadScenarioIntoEditor('{{ s.filename }}')">
+              <div>
+                <strong>{{ s.filename }}</strong>
+                <div class="exp-meta">{{ s.duration }} steps · {{ s.num_events }} events</div>
+              </div>
+              <button class="btn btn-secondary btn-sm">Load</button>
+            </div>
+            {% endfor %}
+          </div>
+          <div class="card">
+            <div class="card-header"><h3>YAML Editor</h3></div>
+            <div class="form-group">
+              <label>Filename</label>
+              <input type="text" id="scenario-filename" placeholder="my_scenario.yaml">
+            </div>
+            <div class="form-group">
+              <label>Scenario Config (YAML)</label>
+              <textarea id="scenario-editor" class="yaml-editor" rows="18" placeholder="duration: 1000&#10;events:&#10;  - time: 100&#10;    action: open_breaker"></textarea>
+            </div>
+            <button class="btn btn-primary" onclick="saveScenario()">💾 Save Scenario</button>
+          </div>
+        </div>
+      </div>
+
+    </main>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</body>
+</html>

@@ -1,18 +1,13 @@
 """
-SIN SCADA Synthetic Data Generator — Web Application
+SIN SCADA Synthetic Data Generator — Researcher Web Application
 
-Flask-based API server for running SCADA power system simulations,
-generating synthetic datasets, training the CNN–LSTM IDS, and
-retrieving results.  Designed for deployment on DigitalOcean App Platform.
-
-Endpoints
----------
-GET  /                  — Landing page / health check
-GET  /health            — JSON health status
-POST /api/run           — Run a scenario and return generated data summary
-POST /api/train         — Train the CNN–LSTM IDS on generated data
-GET  /api/scenarios     — List available scenario configs
-POST /api/export        — Run scenario and export data as downloadable CSV/JSON
+Full-featured Flask application with:
+- Researcher authentication (login/logout)
+- Dashboard for experiment management
+- Scenario configuration & baseline data generation
+- CNN–LSTM IDS training with iterative re-testing
+- Experiment history & comparison
+- Results visualization
 """
 
 from __future__ import annotations
@@ -22,406 +17,172 @@ import os
 import io
 import csv
 import time
+import uuid
+import hashlib
+import secrets
 import traceback
-from typing import Any, Dict
+from datetime import datetime
+from functools import wraps
+from typing import Any, Dict, List, Optional
 
 import yaml
-from flask import Flask, jsonify, request, render_template_string, send_file
 import numpy as np
+from flask import (
+    Flask, jsonify, request, render_template, redirect,
+    url_for, session, flash, send_file, abort,
+)
 
 from environment.sin_power_env import SINPowerEnv, SIMULATION_ONLY
 from environment.logger import DataLogger
-from ids.evaluation import prepare_dataset, evaluate_model, run_experiments
+from ids.evaluation import prepare_dataset, evaluate_model
 from ids.cnn_lstm_model import CNNLSTMModel
 
 # ---------------------------------------------------------------------------
-# App factory
+# App configuration
 # ---------------------------------------------------------------------------
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
 app.config["JSON_SORT_KEYS"] = False
+app.config["PERMANENT_SESSION_LIFETIME"] = 86400  # 24 hours
 
-# Store last run results in memory for quick retrieval
-_last_run: Dict[str, Any] = {}
+# Data directories
+DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+EXPERIMENTS_DIR = os.path.join(DATA_DIR, "experiments")
+SCENARIOS_DIR = os.path.join(os.path.dirname(__file__), "scenarios")
+os.makedirs(EXPERIMENTS_DIR, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# User management (file-based, suitable for small research teams)
+# ---------------------------------------------------------------------------
+
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
+
+
+def _hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode()).hexdigest()
+
+
+def _load_users() -> Dict[str, Any]:
+    if os.path.isfile(USERS_FILE):
+        with open(USERS_FILE, "r") as f:
+            return json.load(f)
+    # Create default researcher account on first run
+    default_users = {
+        "researcher": {
+            "password": _hash_password("scada2026"),
+            "name": "Lead Researcher",
+            "role": "admin",
+            "created": datetime.utcnow().isoformat(),
+        }
+    }
+    os.makedirs(os.path.dirname(USERS_FILE), exist_ok=True)
+    with open(USERS_FILE, "w") as f:
+        json.dump(default_users, f, indent=2)
+    return default_users
+
+
+def _save_users(users: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(USERS_FILE), exist_ok=True)
+    with open(USERS_FILE, "w") as f:
+        json.dump(users, f, indent=2)
 
 
 # ---------------------------------------------------------------------------
-# HTML landing page
+# Auth decorator
 # ---------------------------------------------------------------------------
 
-LANDING_HTML = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SIN SCADA — Synthetic Data Generator</title>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: 'Inter', system-ui, sans-serif;
-      background: linear-gradient(135deg, #0f0c29 0%, #1a1a3e 40%, #24243e 100%);
-      color: #e0e0e0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .container {
-      max-width: 720px;
-      width: 90%;
-      padding: 2.5rem;
-      background: rgba(255,255,255,0.04);
-      border: 1px solid rgba(255,255,255,0.08);
-      border-radius: 20px;
-      backdrop-filter: blur(16px);
-      box-shadow: 0 8px 32px rgba(0,0,0,0.4);
-    }
-    .badge {
-      display: inline-block;
-      padding: 4px 12px;
-      font-size: 0.7rem;
-      font-weight: 600;
-      letter-spacing: 1.2px;
-      text-transform: uppercase;
-      border-radius: 20px;
-      background: linear-gradient(90deg, #00c9ff, #92fe9d);
-      color: #0f0c29;
-      margin-bottom: 1rem;
-    }
-    h1 {
-      font-size: 2rem;
-      font-weight: 700;
-      background: linear-gradient(90deg, #00c9ff, #92fe9d);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      margin-bottom: 0.5rem;
-    }
-    p.subtitle { color: #aaa; margin-bottom: 2rem; font-size: 0.95rem; }
-    .endpoints { list-style: none; }
-    .endpoints li {
-      padding: 0.85rem 1rem;
-      margin-bottom: 0.6rem;
-      background: rgba(255,255,255,0.04);
-      border: 1px solid rgba(255,255,255,0.06);
-      border-radius: 12px;
-      display: flex;
-      gap: 0.8rem;
-      align-items: center;
-      transition: background 0.2s;
-    }
-    .endpoints li:hover { background: rgba(255,255,255,0.08); }
-    .method {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.7rem;
-      font-weight: 700;
-      padding: 3px 8px;
-      border-radius: 6px;
-      min-width: 48px;
-      text-align: center;
-    }
-    .get  { background: #1b5e20; color: #a5d6a7; }
-    .post { background: #e65100; color: #ffcc80; }
-    .path {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.85rem;
-      color: #92fe9d;
-      flex-shrink: 0;
-    }
-    .desc { color: #999; font-size: 0.82rem; }
-    .status-bar {
-      margin-top: 2rem;
-      padding: 1rem;
-      background: rgba(0,201,255,0.06);
-      border: 1px solid rgba(0,201,255,0.15);
-      border-radius: 12px;
-      display: flex;
-      justify-content: space-between;
-      font-size: 0.82rem;
-    }
-    .dot {
-      display: inline-block;
-      width: 8px; height: 8px;
-      border-radius: 50%;
-      background: #92fe9d;
-      margin-right: 6px;
-      animation: pulse 2s infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0.4; }
-    }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <span class="badge">Simulation Only</span>
-    <h1>SIN SCADA Generator</h1>
-    <p class="subtitle">Synthetic SCADA power-system data generation &amp; CNN–LSTM IDS evaluation API</p>
-    <ul class="endpoints">
-      <li>
-        <span class="method get">GET</span>
-        <span class="path">/health</span>
-        <span class="desc">Health check &amp; system info</span>
-      </li>
-      <li>
-        <span class="method post">POST</span>
-        <span class="path">/api/run</span>
-        <span class="desc">Run a scenario &amp; get data summary</span>
-      </li>
-      <li>
-        <span class="method post">POST</span>
-        <span class="path">/api/train</span>
-        <span class="desc">Train CNN–LSTM IDS on generated data</span>
-      </li>
-      <li>
-        <span class="method get">GET</span>
-        <span class="path">/api/scenarios</span>
-        <span class="desc">List available scenario configs</span>
-      </li>
-      <li>
-        <span class="method post">POST</span>
-        <span class="path">/api/export</span>
-        <span class="desc">Export generated data as CSV/JSON</span>
-      </li>
-    </ul>
-    <div class="status-bar">
-      <span><span class="dot"></span> Simulation engine online</span>
-      <span>SIMULATION_ONLY = {{ sim_flag }}</span>
-    </div>
-  </div>
-</body>
-</html>
-"""
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user" not in session:
+            return redirect(url_for("login"))
+        return f(*args, **kwargs)
+    return decorated
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Experiment persistence
 # ---------------------------------------------------------------------------
 
-@app.route("/")
-def index():
-    """Landing page with API documentation."""
-    return render_template_string(LANDING_HTML, sim_flag=SIMULATION_ONLY)
+def _save_experiment(exp: Dict[str, Any]) -> str:
+    exp_id = exp.get("id", str(uuid.uuid4())[:8])
+    exp["id"] = exp_id
+    path = os.path.join(EXPERIMENTS_DIR, f"{exp_id}.json")
+    with open(path, "w") as f:
+        json.dump(exp, f, indent=2, default=str)
+    return exp_id
 
 
-@app.route("/health")
-def health():
-    """Health check endpoint (used by DigitalOcean for readiness probes)."""
-    return jsonify({
-        "status": "healthy",
-        "simulation_only": SIMULATION_ONLY,
-        "service": "sin-scada-generator",
-        "version": "1.0.0",
-        "timestamp": time.time(),
-    })
+def _load_experiment(exp_id: str) -> Optional[Dict[str, Any]]:
+    path = os.path.join(EXPERIMENTS_DIR, f"{exp_id}.json")
+    if os.path.isfile(path):
+        with open(path, "r") as f:
+            return json.load(f)
+    return None
 
 
-@app.route("/api/scenarios", methods=["GET"])
-def list_scenarios():
-    """List available scenario YAML files."""
-    scenario_dir = os.path.join(os.path.dirname(__file__), "scenarios")
-    files = []
-    if os.path.isdir(scenario_dir):
-        for fname in sorted(os.listdir(scenario_dir)):
+def _list_experiments() -> List[Dict[str, Any]]:
+    experiments = []
+    if os.path.isdir(EXPERIMENTS_DIR):
+        for fname in sorted(os.listdir(EXPERIMENTS_DIR), reverse=True):
+            if fname.endswith(".json"):
+                path = os.path.join(EXPERIMENTS_DIR, fname)
+                with open(path, "r") as f:
+                    experiments.append(json.load(f))
+    return experiments
+
+
+def _delete_experiment(exp_id: str) -> bool:
+    path = os.path.join(EXPERIMENTS_DIR, f"{exp_id}.json")
+    if os.path.isfile(path):
+        os.remove(path)
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Scenario helpers
+# ---------------------------------------------------------------------------
+
+def _list_scenarios() -> List[Dict[str, Any]]:
+    scenarios = []
+    if os.path.isdir(SCENARIOS_DIR):
+        for fname in sorted(os.listdir(SCENARIOS_DIR)):
             if fname.endswith((".yaml", ".yml")):
-                fpath = os.path.join(scenario_dir, fname)
-                with open(fpath, "r", encoding="utf-8") as f:
+                fpath = os.path.join(SCENARIOS_DIR, fname)
+                with open(fpath, "r") as f:
                     cfg = yaml.safe_load(f)
-                files.append({
+                scenarios.append({
                     "filename": fname,
+                    "config": cfg,
                     "duration": cfg.get("duration"),
                     "num_events": len(cfg.get("events", [])),
                 })
-    return jsonify({"scenarios": files})
+    return scenarios
 
 
-@app.route("/api/run", methods=["POST"])
-def run_scenario():
-    """Run a simulation scenario.
-
-    Accepts JSON body with optional fields:
-      - scenario_file: str  (filename from scenarios/ directory)
-      - scenario: dict      (inline scenario config — overrides file)
-      - seed: int           (random seed for reproducibility)
-    """
-    global _last_run
-    body = request.get_json(silent=True) or {}
-
-    try:
-        config = _resolve_scenario(body)
-        seed = body.get("seed", 42)
-
-        env = SINPowerEnv(config, seed=seed)
-        t0 = time.time()
-        logger = env.run_scenario(verbose=False)
-        elapsed = round(time.time() - t0, 3)
-
-        summary = logger.summary()
-        _last_run = {
-            "logger": logger,
-            "config": config,
-            "summary": summary,
-            "elapsed_s": elapsed,
-        }
-
-        # Sample records for preview
-        sample_phys = logger.physical_logs[:3] if logger.physical_logs else []
-        sample_net = logger.network_logs[:3] if logger.network_logs else []
-
-        return jsonify({
-            "status": "success",
-            "elapsed_seconds": elapsed,
-            "summary": summary,
-            "events_logged": [
-                {"time": e.get("time"), "action": e.get("action")}
-                for e in logger.event_logs
-            ],
-            "sample_physical": _sanitise(sample_phys),
-            "sample_network": _sanitise(sample_net),
-        })
-    except Exception as exc:
-        return jsonify({"status": "error", "message": str(exc),
-                        "traceback": traceback.format_exc()}), 500
-
-
-@app.route("/api/train", methods=["POST"])
-def train_ids():
-    """Train the CNN–LSTM IDS on the last (or a new) simulation run.
-
-    Accepts JSON body with optional fields:
-      - window_size: int (default 50)
-      - epochs: int      (default 10)
-      - learning_rate: float (default 0.001)
-      - scenario_file: str  (run new scenario first if provided)
-    """
-    global _last_run
-    body = request.get_json(silent=True) or {}
-
-    try:
-        # If a scenario is specified, run it first
-        if body.get("scenario_file") or body.get("scenario"):
-            config = _resolve_scenario(body)
-            env = SINPowerEnv(config, seed=body.get("seed", 42))
-            logger = env.run_scenario()
-            _last_run = {"logger": logger, "config": config,
-                         "summary": logger.summary()}
-        elif not _last_run.get("logger"):
-            return jsonify({"status": "error",
-                            "message": "No data available. Run /api/run first."}), 400
-
-        logger = _last_run["logger"]
-        window_size = body.get("window_size", 50)
-        epochs = body.get("epochs", 10)
-        lr = body.get("learning_rate", 1e-3)
-
-        X, y = prepare_dataset(logger, window_size=window_size)
-        if X.shape[0] == 0:
-            return jsonify({"status": "error",
-                            "message": "Not enough data for windowing."}), 400
-
-        # Split 70/30
-        split = int(len(X) * 0.7)
-        X_train, y_train = X[:split], y[:split]
-        X_test, y_test = X[split:], y[split:]
-
-        model = CNNLSTMModel(
-            n_features=X.shape[2],
-            window_size=window_size,
-            epochs=epochs,
-            learning_rate=lr,
-        )
-        history = model.fit(X_train, y_train, verbose=False)
-        metrics = evaluate_model(model, X_test, y_test)
-
-        return jsonify({
-            "status": "success",
-            "dataset": {
-                "total_windows": int(X.shape[0]),
-                "train_windows": int(X_train.shape[0]),
-                "test_windows": int(X_test.shape[0]),
-                "n_features": int(X.shape[2]),
-                "attack_ratio": float(round(y.mean(), 4)),
-            },
-            "training_history": history,
-            "test_metrics": metrics,
-        })
-    except Exception as exc:
-        return jsonify({"status": "error", "message": str(exc),
-                        "traceback": traceback.format_exc()}), 500
-
-
-@app.route("/api/export", methods=["POST"])
-def export_data():
-    """Export the last simulation's data as a downloadable file.
-
-    Accepts JSON body with:
-      - format: "csv" | "json"  (default "json")
-      - stream: "physical" | "network" | "events" | "all" (default "all")
-    """
-    if not _last_run.get("logger"):
-        return jsonify({"status": "error",
-                        "message": "No data available. Run /api/run first."}), 400
-
-    body = request.get_json(silent=True) or {}
-    fmt = body.get("format", "json")
-    stream = body.get("stream", "all")
-    logger: DataLogger = _last_run["logger"]
-
-    streams = {
-        "physical": logger.physical_logs,
-        "network": logger.network_logs,
-        "events": logger.event_logs,
-    }
-    if stream != "all" and stream in streams:
-        data = {stream: streams[stream]}
-    else:
-        data = streams
-
-    if fmt == "csv":
-        buf = io.StringIO()
-        for name, rows in data.items():
-            buf.write(f"# --- {name} ---\n")
-            if rows:
-                writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()),
-                                        extrasaction="ignore")
-                writer.writeheader()
-                writer.writerows(rows)
-            buf.write("\n")
-        buf.seek(0)
-        return send_file(
-            io.BytesIO(buf.getvalue().encode("utf-8")),
-            mimetype="text/csv",
-            as_attachment=True,
-            download_name="scada_data.csv",
-        )
-    else:
-        return jsonify(_sanitise_dict(data))
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _resolve_scenario(body: dict) -> dict:
-    """Load a scenario config from file or inline body."""
-    if "scenario" in body and isinstance(body["scenario"], dict):
-        return body["scenario"]
-
-    fname = body.get("scenario_file", "example_scenario.yaml")
-    scenario_dir = os.path.join(os.path.dirname(__file__), "scenarios")
-    fpath = os.path.join(scenario_dir, fname)
-
+def _load_scenario(filename: str) -> Dict[str, Any]:
+    fpath = os.path.join(SCENARIOS_DIR, filename)
     if not os.path.isfile(fpath):
-        raise FileNotFoundError(f"Scenario file not found: {fname}")
-
-    with open(fpath, "r", encoding="utf-8") as f:
+        raise FileNotFoundError(f"Scenario not found: {filename}")
+    with open(fpath, "r") as f:
         return yaml.safe_load(f)
 
 
+def _save_scenario(filename: str, config: Dict[str, Any]) -> None:
+    if not filename.endswith((".yaml", ".yml")):
+        filename += ".yaml"
+    fpath = os.path.join(SCENARIOS_DIR, filename)
+    with open(fpath, "w") as f:
+        yaml.dump(config, f, default_flow_style=False, sort_keys=False)
+
+
+# ---------------------------------------------------------------------------
+# Numpy serialisation helper
+# ---------------------------------------------------------------------------
+
 def _sanitise(obj):
-    """Convert numpy / non-JSON types to plain Python."""
     if isinstance(obj, list):
         return [_sanitise(item) for item in obj]
     if isinstance(obj, dict):
@@ -432,16 +193,493 @@ def _sanitise(obj):
         return float(obj)
     if isinstance(obj, np.ndarray):
         return obj.tolist()
+    if isinstance(obj, (datetime,)):
+        return obj.isoformat()
     return obj
 
 
-def _sanitise_dict(d):
-    return _sanitise(d)
+# ===================================================================
+# ROUTES — Authentication
+# ===================================================================
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        users = _load_users()
+        user = users.get(username)
+        if user and user["password"] == _hash_password(password):
+            session.permanent = True
+            session["user"] = username
+            session["name"] = user.get("name", username)
+            session["role"] = user.get("role", "researcher")
+            flash("Welcome back!", "success")
+            return redirect(url_for("dashboard"))
+        flash("Invalid username or password.", "error")
+    return render_template("login.html")
 
 
-# ---------------------------------------------------------------------------
+@app.route("/logout")
+def logout():
+    session.clear()
+    flash("You have been logged out.", "info")
+    return redirect(url_for("login"))
+
+
+@app.route("/register", methods=["POST"])
+@login_required
+def register_user():
+    """Allow admin to create new researcher accounts."""
+    if session.get("role") != "admin":
+        abort(403)
+    data = request.get_json()
+    username = data.get("username", "").strip()
+    password = data.get("password", "")
+    name = data.get("name", username)
+    if not username or not password:
+        return jsonify({"error": "Username and password required"}), 400
+    users = _load_users()
+    if username in users:
+        return jsonify({"error": "User already exists"}), 409
+    users[username] = {
+        "password": _hash_password(password),
+        "name": name,
+        "role": "researcher",
+        "created": datetime.utcnow().isoformat(),
+    }
+    _save_users(users)
+    return jsonify({"status": "created", "username": username})
+
+
+# ===================================================================
+# ROUTES — Dashboard pages
+# ===================================================================
+
+@app.route("/")
+@login_required
+def dashboard():
+    experiments = _list_experiments()
+    scenarios = _list_scenarios()
+    return render_template(
+        "dashboard.html",
+        user=session.get("name"),
+        role=session.get("role"),
+        experiments=experiments,
+        scenarios=scenarios,
+        sim_flag=SIMULATION_ONLY,
+    )
+
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "status": "healthy",
+        "simulation_only": SIMULATION_ONLY,
+        "service": "sin-scada-generator",
+        "version": "1.0.0",
+    })
+
+
+# ===================================================================
+# ROUTES — Scenario management
+# ===================================================================
+
+@app.route("/api/scenarios", methods=["GET"])
+@login_required
+def api_list_scenarios():
+    return jsonify({"scenarios": _list_scenarios()})
+
+
+@app.route("/api/scenarios/<filename>", methods=["GET"])
+@login_required
+def api_get_scenario(filename):
+    try:
+        config = _load_scenario(filename)
+        return jsonify({"filename": filename, "config": config})
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/scenarios", methods=["POST"])
+@login_required
+def api_save_scenario():
+    data = request.get_json()
+    filename = data.get("filename", "")
+    config = data.get("config", {})
+    if not filename or not config:
+        return jsonify({"error": "filename and config required"}), 400
+    _save_scenario(filename, config)
+    return jsonify({"status": "saved", "filename": filename})
+
+
+@app.route("/api/scenarios/<filename>", methods=["DELETE"])
+@login_required
+def api_delete_scenario(filename):
+    fpath = os.path.join(SCENARIOS_DIR, filename)
+    if os.path.isfile(fpath):
+        os.remove(fpath)
+        return jsonify({"status": "deleted"})
+    return jsonify({"error": "not found"}), 404
+
+
+# ===================================================================
+# ROUTES — Run simulation (generate baseline data)
+# ===================================================================
+
+@app.route("/api/run", methods=["POST"])
+@login_required
+def api_run():
+    body = request.get_json(silent=True) or {}
+    try:
+        # Resolve scenario
+        if "scenario" in body:
+            config = body["scenario"]
+        else:
+            fname = body.get("scenario_file", "example_scenario.yaml")
+            config = _load_scenario(fname)
+
+        # Apply baseline overrides
+        overrides = body.get("overrides", {})
+        if overrides:
+            config = _apply_overrides(config, overrides)
+
+        seed = body.get("seed", 42)
+        exp_name = body.get("name", f"run_{datetime.utcnow().strftime('%H%M%S')}")
+
+        env = SINPowerEnv(config, seed=seed)
+        t0 = time.time()
+        logger = env.run_scenario(verbose=False)
+        elapsed = round(time.time() - t0, 3)
+
+        summary = logger.summary()
+
+        # Collect sample data for visualisation
+        phys_samples = _extract_timeseries(logger.physical_logs)
+        event_timeline = [
+            {"time": e.get("time"), "action": e.get("action"), "source": e.get("source", "")}
+            for e in logger.event_logs
+        ]
+
+        # Save experiment
+        exp = {
+            "id": str(uuid.uuid4())[:8],
+            "name": exp_name,
+            "type": "baseline",
+            "scenario_file": body.get("scenario_file", "inline"),
+            "scenario_config": config,
+            "seed": seed,
+            "overrides": overrides,
+            "timestamp": datetime.utcnow().isoformat(),
+            "researcher": session.get("user", "unknown"),
+            "elapsed_s": elapsed,
+            "summary": summary,
+            "event_timeline": event_timeline,
+            "physical_timeseries": phys_samples,
+            "network_sample": _sanitise(logger.network_logs[:5]),
+            "training": None,
+            "metrics": None,
+            "iterations": [],
+        }
+        exp_id = _save_experiment(exp)
+
+        return jsonify({"status": "success", "experiment": _sanitise(exp)})
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc),
+                        "trace": traceback.format_exc()}), 500
+
+
+# ===================================================================
+# ROUTES — Train CNN-LSTM on experiment data
+# ===================================================================
+
+@app.route("/api/train/<exp_id>", methods=["POST"])
+@login_required
+def api_train(exp_id):
+    exp = _load_experiment(exp_id)
+    if not exp:
+        return jsonify({"error": "Experiment not found"}), 404
+
+    body = request.get_json(silent=True) or {}
+    try:
+        # Re-run simulation to get logger data
+        config = exp["scenario_config"]
+        seed = exp.get("seed", 42)
+        env = SINPowerEnv(config, seed=seed)
+        logger = env.run_scenario()
+
+        window_size = body.get("window_size", 50)
+        epochs = body.get("epochs", 10)
+        lr = body.get("learning_rate", 0.001)
+        train_ratio = body.get("train_ratio", 0.7)
+
+        X, y = prepare_dataset(logger, window_size=window_size)
+        if X.shape[0] == 0:
+            return jsonify({"error": "Insufficient data for windowing. Increase duration or decrease window_size."}), 400
+
+        split = int(len(X) * train_ratio)
+        X_train, y_train = X[:split], y[:split]
+        X_test, y_test = X[split:], y[split:]
+
+        model = CNNLSTMModel(
+            n_features=X.shape[2],
+            window_size=window_size,
+            epochs=epochs,
+            learning_rate=lr,
+        )
+        t0 = time.time()
+        history = model.fit(X_train, y_train, verbose=False)
+        train_time = round(time.time() - t0, 3)
+
+        metrics = evaluate_model(model, X_test, y_test)
+
+        # Store training results in experiment
+        training_result = {
+            "timestamp": datetime.utcnow().isoformat(),
+            "params": {
+                "window_size": window_size,
+                "epochs": epochs,
+                "learning_rate": lr,
+                "train_ratio": train_ratio,
+            },
+            "dataset": {
+                "total_windows": int(X.shape[0]),
+                "train_windows": int(X_train.shape[0]),
+                "test_windows": int(X_test.shape[0]),
+                "n_features": int(X.shape[2]),
+                "attack_ratio": float(round(y.mean(), 4)),
+                "normal_count": int((y == 0).sum()),
+                "attack_count": int((y == 1).sum()),
+            },
+            "history": history,
+            "metrics": _sanitise(metrics),
+            "train_time_s": train_time,
+        }
+
+        exp["training"] = training_result
+        exp["metrics"] = _sanitise(metrics)
+        _save_experiment(exp)
+
+        return jsonify({"status": "success", "training": _sanitise(training_result)})
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc),
+                        "trace": traceback.format_exc()}), 500
+
+
+# ===================================================================
+# ROUTES — Iterate: modify baseline & re-test
+# ===================================================================
+
+@app.route("/api/iterate/<exp_id>", methods=["POST"])
+@login_required
+def api_iterate(exp_id):
+    """Create a new iteration from an existing experiment with modified parameters."""
+    parent_exp = _load_experiment(exp_id)
+    if not parent_exp:
+        return jsonify({"error": "Parent experiment not found"}), 404
+
+    body = request.get_json(silent=True) or {}
+    try:
+        # Start from parent scenario config
+        config = parent_exp["scenario_config"].copy()
+
+        # Apply new overrides
+        overrides = body.get("overrides", {})
+        if overrides:
+            config = _apply_overrides(config, overrides)
+
+        # Allow changing events
+        if "events" in body:
+            config["events"] = body["events"]
+
+        # Allow changing duration
+        if "duration" in body:
+            config["duration"] = body["duration"]
+
+        seed = body.get("seed", parent_exp.get("seed", 42))
+        iter_name = body.get("name", f"iter_{len(parent_exp.get('iterations', []))+1}")
+
+        # Run simulation
+        env = SINPowerEnv(config, seed=seed)
+        t0 = time.time()
+        logger = env.run_scenario()
+        elapsed = round(time.time() - t0, 3)
+
+        # Train if requested
+        training_result = None
+        metrics = None
+        train_params = body.get("training", {})
+        if train_params.get("auto_train", True):
+            window_size = train_params.get("window_size", 50)
+            epochs = train_params.get("epochs", 10)
+            lr = train_params.get("learning_rate", 0.001)
+
+            X, y = prepare_dataset(logger, window_size=window_size)
+            if X.shape[0] > 0:
+                split = int(len(X) * 0.7)
+                X_train, y_train = X[:split], y[:split]
+                X_test, y_test = X[split:], y[split:]
+
+                model = CNNLSTMModel(
+                    n_features=X.shape[2],
+                    window_size=window_size,
+                    epochs=epochs,
+                    learning_rate=lr,
+                )
+                history = model.fit(X_train, y_train)
+                metrics = _sanitise(evaluate_model(model, X_test, y_test))
+                training_result = {
+                    "params": {"window_size": window_size, "epochs": epochs, "learning_rate": lr},
+                    "dataset": {
+                        "total_windows": int(X.shape[0]),
+                        "attack_ratio": float(round(y.mean(), 4)),
+                    },
+                    "history": history,
+                    "metrics": metrics,
+                }
+
+        # Build iteration record
+        iteration = {
+            "id": str(uuid.uuid4())[:8],
+            "name": iter_name,
+            "parent_id": exp_id,
+            "timestamp": datetime.utcnow().isoformat(),
+            "researcher": session.get("user", "unknown"),
+            "overrides": overrides,
+            "scenario_config": config,
+            "seed": seed,
+            "elapsed_s": elapsed,
+            "summary": logger.summary(),
+            "event_timeline": [
+                {"time": e.get("time"), "action": e.get("action")}
+                for e in logger.event_logs
+            ],
+            "physical_timeseries": _extract_timeseries(logger.physical_logs),
+            "training": training_result,
+            "metrics": metrics,
+        }
+
+        # Save as child of parent experiment
+        if "iterations" not in parent_exp:
+            parent_exp["iterations"] = []
+        parent_exp["iterations"].append(iteration)
+        _save_experiment(parent_exp)
+
+        # Also save as standalone experiment for independent access
+        standalone = {**iteration, "type": "iteration", "iterations": []}
+        _save_experiment(standalone)
+
+        return jsonify({"status": "success", "iteration": _sanitise(iteration)})
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc),
+                        "trace": traceback.format_exc()}), 500
+
+
+# ===================================================================
+# ROUTES — Experiment management
+# ===================================================================
+
+@app.route("/api/experiments", methods=["GET"])
+@login_required
+def api_list_experiments():
+    return jsonify({"experiments": _sanitise(_list_experiments())})
+
+
+@app.route("/api/experiments/<exp_id>", methods=["GET"])
+@login_required
+def api_get_experiment(exp_id):
+    exp = _load_experiment(exp_id)
+    if not exp:
+        return jsonify({"error": "not found"}), 404
+    return jsonify({"experiment": _sanitise(exp)})
+
+
+@app.route("/api/experiments/<exp_id>", methods=["DELETE"])
+@login_required
+def api_delete_experiment(exp_id):
+    if _delete_experiment(exp_id):
+        return jsonify({"status": "deleted"})
+    return jsonify({"error": "not found"}), 404
+
+
+@app.route("/api/experiments/<exp_id>/export", methods=["GET"])
+@login_required
+def api_export_experiment(exp_id):
+    exp = _load_experiment(exp_id)
+    if not exp:
+        return jsonify({"error": "not found"}), 404
+
+    buf = io.BytesIO()
+    buf.write(json.dumps(_sanitise(exp), indent=2, default=str).encode("utf-8"))
+    buf.seek(0)
+    return send_file(
+        buf,
+        mimetype="application/json",
+        as_attachment=True,
+        download_name=f"experiment_{exp_id}.json",
+    )
+
+
+@app.route("/api/compare", methods=["POST"])
+@login_required
+def api_compare():
+    """Compare metrics across multiple experiments."""
+    body = request.get_json(silent=True) or {}
+    exp_ids = body.get("experiment_ids", [])
+    comparison = []
+    for eid in exp_ids:
+        exp = _load_experiment(eid)
+        if exp:
+            comparison.append({
+                "id": exp["id"],
+                "name": exp.get("name", ""),
+                "type": exp.get("type", ""),
+                "timestamp": exp.get("timestamp", ""),
+                "metrics": exp.get("metrics"),
+                "summary": exp.get("summary"),
+                "overrides": exp.get("overrides", {}),
+            })
+    return jsonify({"comparison": _sanitise(comparison)})
+
+
+# ===================================================================
+# Helpers
+# ===================================================================
+
+def _apply_overrides(config: dict, overrides: dict) -> dict:
+    """Deep-merge overrides into scenario config."""
+    config = config.copy()
+    for key, val in overrides.items():
+        if isinstance(val, dict) and isinstance(config.get(key), dict):
+            config[key] = _apply_overrides(config[key], val)
+        else:
+            config[key] = val
+    return config
+
+
+def _extract_timeseries(physical_logs: list, max_points: int = 500) -> dict:
+    """Extract key time-series arrays for chart rendering."""
+    if not physical_logs:
+        return {}
+
+    step = max(1, len(physical_logs) // max_points)
+    sampled = physical_logs[::step]
+
+    ts: Dict[str, list] = {"time": []}
+    for record in sampled:
+        ts["time"].append(record.get("sim_time", record.get("time_step", 0)))
+        for key, val in record.items():
+            if key in ("is_synthetic", "sim_time", "time_step", "log_type"):
+                continue
+            if isinstance(val, (int, float)):
+                ts.setdefault(key, []).append(round(float(val), 4))
+
+    return ts
+
+
+# ===================================================================
 # Entry point
-# ---------------------------------------------------------------------------
+# ===================================================================
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
