@@ -1,0 +1,20 @@
+# Production dependencies
+numpy>=1.24
+pyyaml>=6.0
+flask>=3.0
+gunicorn>=21.2
+
+# Testing
+pytest>=7.0
+
+# Optional — CNN-LSTM training (uncomment for GPU-enabled training)
+# torch>=2.0
+
+# Optional — SHAP explanations
+# shap>=0.43
+
+# Optional — Gym-compatible spaces
+# gymnasium>=0.28
+
+# Optional — DataFrame export
+# pandas>=2.0

@@ -1,0 +1,78 @@
+# ==========================================================================
+# Example Scenario Configuration — SIN SCADA Power System
+# ==========================================================================
+# This scenario simulates a 1 000-second window of operation on a
+# simplified SIN sub-system with three buses and a small set of attack
+# events injected at specific times.
+#
+# Researchers can duplicate and modify this file to create new scenarios
+# for Monte Carlo experimentation without touching any Python code.
+# ==========================================================================
+
+duration: 1000          # Total simulation steps (~1 second per step)
+
+# -- Power system parameters -----------------------------------------------
+power_system:
+  base_load: 5.0        # MW baseline load
+  num_buses: 3           # Number of buses in the simplified model
+  nominal_frequency: 60  # Hz (Brazilian standard)
+
+# -- SCADA network topology ------------------------------------------------
+network_topology:
+  nodes:
+    - PLC1               # Controls breaker on Bus 1
+    - PLC2               # Controls generation on Bus 2
+    - HMI                # Human-Machine Interface (master station)
+  protocol: modbus_tcp
+
+# -- Action space (for RL / adversarial agent) ------------------------------
+action_meanings:
+  0: no_attack
+  1: open_breaker        # Unauthorised command injection
+  2: dos_attack           # Denial-of-service flood
+  3: gen_trip             # Simulated generator trip (physical fault)
+
+# -- Observation space dimension -------------------------------------------
+obs_dim: 10
+
+# -- Scheduled events (ground-truth timeline) ------------------------------
+events:
+  # Normal operations
+  - time: 50
+    action: close_breaker
+    source: operator
+    target: PLC1
+    description: "Routine breaker reset by authorised operator"
+
+  # Attack 1: Command injection — opens breaker without authorisation
+  - time: 200
+    action: open_breaker
+    source: attacker
+    target: PLC1
+    description: "Malicious command injection — unauthorised breaker open"
+
+  # Attack recovery: operator restores breaker
+  - time: 250
+    action: close_breaker
+    source: operator
+    target: PLC1
+    description: "Operator recovers from attack — closes breaker"
+
+  # Attack 2: Denial-of-service flood on HMI
+  - time: 500
+    action: dos_attack
+    target: HMI
+    flood_count: 80
+    description: "DoS attack — 80 junk packets flood the HMI"
+
+  # Physical fault: generator trip (not an attack, a normal disturbance)
+  - time: 700
+    action: gen_trip
+    description: "Generator trip event — load/generation imbalance"
+
+  # Second command injection later in the scenario
+  - time: 850
+    action: open_breaker
+    source: attacker
+    target: PLC1
+    description: "Second unauthorised breaker open"

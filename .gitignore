@@ -1,0 +1,35 @@
+# Byte-compiled / optimised
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.env/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Output data (generated at runtime)
+output/
+
+# Distribution
+*.egg-info/
+dist/
+build/
+
+# pytest
+.pytest_cache/
+
+# Coverage
+htmlcov/
+.coverage
