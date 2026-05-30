@@ -13,6 +13,7 @@ Full-featured Flask application with:
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 import os
 import io
 import csv
@@ -42,9 +43,16 @@ from ids.cnn_lstm_model import CNNLSTMModel
 # ---------------------------------------------------------------------------
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
+# IMPORTANT: Use a fixed key so all gunicorn workers share the same session signer.
+# Override via SECRET_KEY env var in production.
+app.secret_key = os.environ.get(
+    "SECRET_KEY",
+    "sin-scada-lab-default-secret-2026-change-in-production",
+)
 app.config["JSON_SORT_KEYS"] = False
-app.config["PERMANENT_SESSION_LIFETIME"] = 86400  # 24 hours
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=24)
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
 
 # Data directories
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -204,12 +212,17 @@ def _sanitise(obj):
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    # If already logged in, go straight to dashboard
+    if "user" in session:
+        return redirect(url_for("dashboard"))
+
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         users = _load_users()
         user = users.get(username)
         if user and user["password"] == _hash_password(password):
+            session.clear()  # Clear any stale session data first
             session.permanent = True
             session["user"] = username
             session["name"] = user.get("name", username)
